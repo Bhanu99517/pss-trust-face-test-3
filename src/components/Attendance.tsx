@@ -125,13 +125,20 @@ const INITIAL_LIVENESS: LivenessState = {
 };
 
 // Tuning constants
-const EAR_THRESHOLD   = 0.21;
-const EAR_CONSEC_MIN  = 2;
-const BLINKS_REQUIRED = 2;
-const SAMPLE_WINDOW   = 30;   // frames to average passive scores over
-const DEPTH_PASS      = 0.45;
-const TEXTURE_PASS    = 0.50;
-const LIVE_THRESHOLD  = 70;   // combined score (out of 100) to pass
+//
+// EAR_THRESHOLD is NOT used directly anymore — we compute an adaptive threshold
+// from each person's own open-eye baseline (see earBaseline ref below).
+// EAR_RATIO_CLOSE = how far below baseline counts as "eye closed"  (30% drop)
+// EAR_RATIO_OPEN  = how far above threshold counts as "eye re-opened" (5% margin)
+const EAR_RATIO_CLOSE  = 0.82;  // eye closed when EAR < baseline * 0.82 (~18% drop)
+const EAR_CONSEC_MIN   = 1;     // frames eye must stay closed (1 = catches fast blinks)
+const BLINKS_REQUIRED  = 2;
+const BASELINE_FRAMES  = 10;    // frames to collect open-eye baseline before blink check
+const SAMPLE_WINDOW    = 30;    // frames to average passive scores over
+const DEPTH_PASS       = 0.45;
+const TEXTURE_PASS     = 0.50;
+const LIVE_THRESHOLD   = 70;    // combined score (out of 100) to pass
+const SHAKE_LIMIT      = 18;    // px nose drift to classify as camera shake not blink
 
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -165,6 +172,17 @@ export default function Attendance({ onBack }: AttendanceProps) {
   const depthSamples                  = useRef<number[]>([]);
   const textureSamples                = useRef<number[]>([]);
   const livenessFrameCount            = useRef(0);
+  // Adaptive EAR baseline — collected from first BASELINE_FRAMES open-eye readings
+  const earBaselineSamples            = useRef<number[]>([]);
+  const earBaseline                   = useRef<number | null>(null);  // null = still calibrating
+  const earCurrent                    = useRef<number>(0);            // latest raw EAR for debug display
+  const [earDebug, setEarDebug]       = useState<string>('--');       // shown in UI
+  // Dedicated blink refs — avoids stale-closure bug when reading from snapshot `cur`
+  const blinkCountRef                 = useRef<number>(0);
+  const blinkStatusRef                = useRef<CheckStatus>('idle');
+  // Nose-position tracking for camera-shake guard
+  const nosePositions                 = useRef<{x:number;y:number}[]>([]);
+  const noseBaseline                  = useRef<{x:number;y:number}|null>(null);
   const [livenessInstruction, setLivenessInstruction] = useState('Look at the camera and blink naturally');
 
   // ── Load models ────────────────────────────────────────────────────────────
@@ -198,11 +216,19 @@ export default function Attendance({ onBack }: AttendanceProps) {
   const stopVideo = () => {
     if (videoRef.current?.srcObject) {
       (videoRef.current.srcObject as MediaStream).getTracks().forEach(t => t.stop());
+      videoRef.current.srcObject = null;
     }
   };
 
+  // Start camera once when entering step 2; keep the same stream alive through step 3.
+  // Only stop when leaving back to step 1 or on unmount.
   useEffect(() => {
-    if (step === 2 || step === 3) startVideo();
+    if (step === 2) {
+      // Fresh stream for liveness
+      stopVideo();
+      setTimeout(startVideo, 80);
+    }
+    // step 3 reuses the same stream — do NOT call startVideo again
   }, [step]);
 
   // ── Liveness rAF loop ──────────────────────────────────────────────────────
@@ -241,18 +267,72 @@ export default function Attendance({ onBack }: AttendanceProps) {
     const cur = { ...livenessRef.current };
     if (cur.done) return; // stop loop once finalized
 
-    // ── 1. Blink ───────────────────────────────────────────────────────────
+    // ── 1. Blink (adaptive EAR + nose-stability anti-shake guard) ───────────
     const ear = computeEAR(lm);
-    let { blinkCount, blinkStatus } = cur;
+    earCurrent.current = ear;
+    setEarDebug(ear.toFixed(3));
+
+    // Nose-tip position to detect camera shake (shaking moves ALL landmarks)
+    const noseTip = lm.positions[30];
+
+    let blinkCount  = blinkCountRef.current;
+    let blinkStatus = blinkStatusRef.current;
 
     if (blinkStatus === 'running') {
-      if (ear < EAR_THRESHOLD) {
-        blinkClosedFrames.current++;
+      if (earBaseline.current === null) {
+        // Phase 1 — calibration: collect open-eye EAR samples above 0.15
+        // Also record nose position baseline for shake detection
+        if (ear > 0.15) {
+          earBaselineSamples.current.push(ear);
+          nosePositions.current.push({ x: noseTip.x, y: noseTip.y });
+        }
+        if (earBaselineSamples.current.length >= BASELINE_FRAMES) {
+          const sorted = [...earBaselineSamples.current].sort((a, b) => b - a);
+          const top = sorted.slice(0, Math.ceil(sorted.length * 0.8));
+          earBaseline.current = avg(top);
+          // Nose baseline = mean of collected positions
+          const nxs = nosePositions.current.map(p => p.x);
+          const nys = nosePositions.current.map(p => p.y);
+          noseBaseline.current = {
+            x: avg(nxs),
+            y: avg(nys),
+          };
+        }
+        setLivenessInstruction('Keep eyes open — calibrating…');
       } else {
-        if (blinkClosedFrames.current >= EAR_CONSEC_MIN) blinkCount++;
-        blinkClosedFrames.current = 0;
+        // Phase 2 — blink detection with camera-shake guard
+        const threshold = earBaseline.current * EAR_RATIO_CLOSE;
+
+        // Shake guard: if nose moved more than SHAKE_LIMIT px from baseline,
+        // this is camera movement not an eye blink — skip the frame
+        const noseDrift = noseBaseline.current
+          ? Math.sqrt(
+              (noseTip.x - noseBaseline.current.x) ** 2 +
+              (noseTip.y - noseBaseline.current.y) ** 2
+            )
+          : 0;
+        const isShaking = noseDrift > SHAKE_LIMIT;
+
+        if (!isShaking) {
+          if (ear < threshold) {
+            blinkClosedFrames.current++;
+          } else {
+            if (blinkClosedFrames.current >= EAR_CONSEC_MIN) {
+              blinkCount++;
+              blinkCountRef.current = blinkCount;
+            }
+            blinkClosedFrames.current = 0;
+          }
+        } else {
+          // Camera moved — reset closed counter to avoid false blink
+          blinkClosedFrames.current = 0;
+        }
+
+        if (blinkCount >= BLINKS_REQUIRED && blinkStatus === 'running') {
+          blinkStatus = 'pass';
+          blinkStatusRef.current = 'pass';
+        }
       }
-      if (blinkCount >= BLINKS_REQUIRED) blinkStatus = 'pass';
     }
 
     // ── 2. Depth ───────────────────────────────────────────────────────────
@@ -276,7 +356,11 @@ export default function Attendance({ onBack }: AttendanceProps) {
     }
 
     // ── Score ──────────────────────────────────────────────────────────────
-    const blinkPart   = blinkStatus === 'pass' ? 40 : (blinkCount / BLINKS_REQUIRED) * 35;
+    // Always read blink values from their dedicated refs (not the stale snapshot)
+    blinkCount  = blinkCountRef.current;
+    blinkStatus = blinkStatusRef.current;
+
+    const blinkPart    = blinkStatus === 'pass' ? 40 : (blinkCount / BLINKS_REQUIRED) * 35;
     const overallScore = Math.min(100, Math.round(blinkPart + depthScore * 30 + textureScore * 30));
 
     const allResolved =
@@ -288,8 +372,11 @@ export default function Attendance({ onBack }: AttendanceProps) {
     const isLive = done && overallScore >= LIVE_THRESHOLD;
 
     // ── Update instruction ─────────────────────────────────────────────────
-    if (blinkStatus === 'running') {
-      setLivenessInstruction(`Blink ${BLINKS_REQUIRED - blinkCount} more time${BLINKS_REQUIRED - blinkCount === 1 ? '' : 's'}`);
+    if (blinkStatus === 'running' && earBaseline.current !== null) {
+      const remaining = BLINKS_REQUIRED - blinkCount;
+      setLivenessInstruction(`Blink ${remaining} more time${remaining === 1 ? '' : 's'}`);
+    } else if (blinkStatus === 'running' && earBaseline.current === null) {
+      setLivenessInstruction('Keep eyes open — calibrating…');
     } else if (depthStatus === 'running' || textureStatus === 'running') {
       setLivenessInstruction('Hold still — analysing face…');
     }
@@ -323,10 +410,20 @@ export default function Attendance({ onBack }: AttendanceProps) {
     if (step === 2 && isModelsLoaded) {
       // Reset all liveness state
       livenessRef.current     = { ...INITIAL_LIVENESS, blinkStatus: 'running', depthStatus: 'running', textureStatus: 'running' };
+      blinkCountRef.current   = 0;
+      blinkStatusRef.current  = 'running';
       blinkClosedFrames.current = 0;
       depthSamples.current    = [];
       textureSamples.current  = [];
       livenessFrameCount.current = 0;
+      earBaselineSamples.current = [];
+      earBaseline.current = null;
+      earCurrent.current  = 0;
+      blinkCountRef.current  = 0;
+      blinkStatusRef.current = 'running';
+      nosePositions.current  = [];
+      noseBaseline.current   = null;
+      setEarDebug('--');
       setLiveness(livenessRef.current);
       setError(null);
       setFaceDetected(false);
@@ -341,21 +438,38 @@ export default function Attendance({ onBack }: AttendanceProps) {
     return () => cancelAnimationFrame(rafRef.current);
   }, [step, isModelsLoaded, runLivenessLoop]);
 
-  // ── Face detection indicator for step 3 ───────────────────────────────────
+  // ── Step 3: Auto-verify as soon as face is detected ─────────────────────
+  const autoVerifyDone = useRef(false); // prevent double-fire
+
   useEffect(() => {
+    if (step !== 3 || !isModelsLoaded) return;
+    autoVerifyDone.current = false;
+    setFaceDetected(false);
+
     let id: ReturnType<typeof setInterval>;
-    if (step === 3 && isModelsLoaded && faceapiRef.current) {
-      id = setInterval(async () => {
-        if (videoRef.current && videoRef.current.readyState === 4) {
-          const d = await faceapiRef.current!
-            .detectSingleFace(videoRef.current)
-            .withFaceLandmarks()
-            .withFaceDescriptor();
-          setFaceDetected(!!d);
-        }
-      }, 500);
-    }
+
+    // Poll every 600ms — wait for a stable face, then fire verifyFace once
+    id = setInterval(async () => {
+      if (autoVerifyDone.current) { clearInterval(id); return; }
+      if (!videoRef.current || videoRef.current.readyState < 2) return;
+
+      const d = await faceapiRef.current!
+        .detectSingleFace(videoRef.current, new faceapiRef.current!.SsdMobilenetv1Options({ minConfidence: 0.5 }))
+        .withFaceLandmarks()
+        .withFaceDescriptor();
+
+      setFaceDetected(!!d);
+
+      if (d && !autoVerifyDone.current) {
+        autoVerifyDone.current = true;
+        clearInterval(id);
+        // Small pause so the green border flashes before verification starts
+        setTimeout(() => verifyFace(), 400);
+      }
+    }, 600);
+
     return () => clearInterval(id);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [step, isModelsLoaded]);
 
   // ── STEP 1: Verify SID + geofence ─────────────────────────────────────────
@@ -442,6 +556,7 @@ export default function Attendance({ onBack }: AttendanceProps) {
 
       if (!detection) {
         setError('No face detected. Please look directly at the camera.');
+        autoVerifyDone.current = false; // allow retry
         setIsVerifying(false);
         return;
       }
@@ -463,6 +578,7 @@ export default function Attendance({ onBack }: AttendanceProps) {
 
       if (distance > 0.6) {
         setError(`Face did not match. Please try again. (distance: ${distance.toFixed(2)})`);
+        autoVerifyDone.current = false; // allow retry
         setIsVerifying(false);
         return;
       }
@@ -517,10 +633,22 @@ export default function Attendance({ onBack }: AttendanceProps) {
     setError(null);
     setFaceDetected(false);
     setLiveness(INITIAL_LIVENESS);
-    livenessRef.current = INITIAL_LIVENESS;
-    // toggling step forces the useEffect to re-fire the loop
-    setStep(1);
-    setTimeout(() => setStep(2), 50);
+    livenessRef.current    = { ...INITIAL_LIVENESS, blinkStatus: 'running', depthStatus: 'running', textureStatus: 'running' };
+    blinkCountRef.current  = 0;
+    blinkStatusRef.current = 'running';
+    blinkClosedFrames.current = 0;
+    depthSamples.current   = [];
+    textureSamples.current = [];
+    livenessFrameCount.current = 0;
+    earBaselineSamples.current = [];
+    earBaseline.current    = null;
+    nosePositions.current  = [];
+    noseBaseline.current   = null;
+    setEarDebug('--');
+    setLivenessInstruction('Look at the camera and blink naturally');
+    // Re-fire the loop without toggling step (camera stays alive)
+    cancelAnimationFrame(rafRef.current);
+    rafRef.current = requestAnimationFrame(runLivenessLoop);
   };
 
   // ── Score ring helper ──────────────────────────────────────────────────────
@@ -704,6 +832,16 @@ export default function Attendance({ onBack }: AttendanceProps) {
                 ))}
               </div>
 
+              {/* EAR debug strip — shows calibration status + live EAR value */}
+              <div className="flex items-center justify-between px-3 py-1.5 bg-slate-50 border border-slate-100 rounded-lg mb-2 text-xs font-mono text-slate-500">
+                <span>
+                  {earBaseline.current === null
+                    ? `Calibrating… ${earBaselineSamples.current.length}/${BASELINE_FRAMES} frames`
+                    : `Baseline: ${earBaseline.current.toFixed(3)}  Threshold: ${(earBaseline.current * EAR_RATIO_CLOSE).toFixed(3)}`}
+                </span>
+                <span className="font-bold text-slate-700">EAR: {earDebug}</span>
+              </div>
+
               {error && (
                 <div className="flex items-start gap-2 text-red-600 bg-red-50 border border-red-100 p-4 rounded-xl mb-4 text-sm text-left">
                   <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />
@@ -781,17 +919,38 @@ export default function Attendance({ onBack }: AttendanceProps) {
 
               {!isSuccess && (
                 <div className="space-y-4">
+                  {/* Auto-verify status — no manual button needed */}
+                  <div className="w-full py-4 rounded-xl bg-slate-50 border border-slate-100 flex items-center justify-center gap-3 text-slate-600 font-medium text-sm">
+                    {isVerifying ? (
+                      <>
+                        <div className="w-4 h-4 border-2 border-slate-400 border-t-slate-700 rounded-full animate-spin" />
+                        <span>Verifying your face…</span>
+                      </>
+                    ) : faceDetected ? (
+                      <>
+                        <div className="w-4 h-4 border-2 border-emerald-400 border-t-emerald-600 rounded-full animate-spin" />
+                        <span>Face detected — verifying…</span>
+                      </>
+                    ) : (
+                      <>
+                        <Camera className="w-4 h-4 text-slate-400" />
+                        <span>Position your face in the circle</span>
+                      </>
+                    )}
+                  </div>
+
+                  {/* Only show retry button on error */}
+                  {error && (
+                    <button
+                      onClick={() => { autoVerifyDone.current = false; setError(null); setFaceDetected(false); }}
+                      className="w-full py-4 bg-slate-900 text-white font-bold rounded-xl hover:bg-slate-800 transition-all flex items-center justify-center gap-2"
+                    >
+                      <RefreshCw className="w-4 h-4" /> Try Again
+                    </button>
+                  )}
+
                   <button
-                    onClick={verifyFace}
-                    disabled={!isModelsLoaded || isVerifying || !faceDetected}
-                    className="w-full py-4 bg-slate-900 text-white font-bold rounded-xl hover:bg-slate-800 transition-all flex items-center justify-center gap-2 disabled:opacity-50"
-                  >
-                    {isVerifying
-                      ? <span>Verifying...</span>
-                      : <><Camera className="w-5 h-5" /><span>Mark Attendance</span></>}
-                  </button>
-                  <button
-                    onClick={() => { stopVideo(); setStep(2); setError(null); setFaceDetected(false); }}
+                    onClick={() => { setStep(2); setError(null); setFaceDetected(false); autoVerifyDone.current = false; }}
                     className="w-full py-4 bg-slate-100 text-slate-600 font-bold rounded-xl hover:bg-slate-200 transition-all"
                   >
                     Back
